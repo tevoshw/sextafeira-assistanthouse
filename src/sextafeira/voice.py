@@ -1,6 +1,9 @@
 import numpy as np
 import sounddevice as sd
+import requests
+import pyttsx3
 from faster_whisper import WhisperModel
+
 
 SR = 16000
 BLOCO_S = 0.03
@@ -11,6 +14,22 @@ MAX_FALA_S = 20
 modelo_stt = WhisperModel("small", device="cpu", compute_type="int8")
 _ = list(modelo_stt.transcribe(np.zeros(SR, dtype=np.float32), language="pt")[0])
 print("✅ Whisper na CPU.", flush=True)
+
+
+def falar(texto):
+    engine = pyttsx3.init()
+    voz = next(
+        (v for v in engine.getProperty("voices")
+         if "pt" in v.id.lower() or "brazil" in v.name.lower() or "portugu" in v.name.lower()),
+        None,
+    )
+    if voz:
+        engine.setProperty("voice", voz.id)
+    engine.setProperty("rate", 170)
+    engine.say(texto)
+    engine.runAndWait()
+    engine.stop()
+
 
 tam = int(SR * BLOCO_S)
 blocos, falando, silencio, duracao = [], False, 0.0, 0.0
@@ -42,3 +61,14 @@ with sd.InputStream(samplerate=SR, channels=1, dtype="float32") as stream:
 segmentos, _ = modelo_stt.transcribe(fala_gravada, language="pt")
 texto = " ".join(s.text.strip() for s in segmentos).strip()
 print(f"Você falou: {texto}", flush=True)
+
+r = requests.post(
+    "http://127.0.0.1:8000/orquestrador",
+    params={"pergunta": texto},
+    timeout=60,
+)
+r.raise_for_status()
+resposta = r.json()["resposta"]
+
+print(f"Resposta: {resposta}", flush=True)
+falar(resposta)
