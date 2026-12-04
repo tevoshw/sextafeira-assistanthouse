@@ -6,10 +6,10 @@ from src.sextafeira.sextafeira_agents.orquestrator.api import router as orquestr
 from src.sextafeira.sextafeira_agents.worker_house.api import router as house_router
 from src.sextafeira.sextafeira_agents.worker_assistant.api import router as assistant_router
 
-#app = FastAPI()
-#app.include_router(house_router)
-#app.include_router(assistant_router)
-#app.include_router(orquestrator_router)
+app = FastAPI()
+app.include_router(house_router)
+app.include_router(assistant_router)
+app.include_router(orquestrator_router)
 
 import os
 import glob
@@ -21,6 +21,13 @@ import traceback
 import unicodedata
 import uuid
 from collections import deque
+import uvicorn
+
+
+def subir_api():
+    uvicorn.run("main:app", port=8000, log_level="warning")
+
+threading.Thread(target=subir_api, daemon=True).start()
 
 # --- DLLs do CUDA (só registra se o pacote nvidia estiver instalado) ---
 _PASTA_NVIDIA = r"C:\Users\tevos\OneDrive\Área de Trabalho\SextaFeira Pessoal\.venv\Lib\site-packages\nvidia"
@@ -60,10 +67,6 @@ ultima_frase_boa = 0.0
 thread_id = str(uuid.uuid4())
 lock_estado = threading.Lock()
 falando_tts = threading.Event()   # indica que a Maria está falando
-
-# Texto que a Maria acabou de falar, para descartar o eco na transcrição
-ultimo_falado = ""
-lock_falado = threading.Lock()
 
 fila_transcricao = queue.Queue()
 fila_fala = queue.Queue()
@@ -108,9 +111,6 @@ def normalizar(t: str) -> str:
 
 def falar_texto(texto):
     # Motor novo a cada fala, para o SAPI não ignorar as seguintes
-    global ultimo_falado
-    with lock_falado:
-        ultimo_falado = normalizar(texto)
     falando_tts.set()
     try:
         v = pyttsx3.init()
@@ -165,14 +165,10 @@ def frase_boa(t: str) -> bool:
 
 
 def responder_turno(pergunta: str) -> str:
-    # Substitua pelo agente real. Exemplo com o orquestrador:
-    # from langchain_core.messages import HumanMessage
-    # r = agente_orquestrador.invoke(
-    #     {"messages": [HumanMessage(content=pergunta)]},
-    #     {"configurable": {"thread_id": thread_id}},
-    # )
-    # return r["messages"][-1].content
-    return f"Você disse: {pergunta}"  # teste enquanto o agente não está ligado
+    # Aqui entra o agente real (orquestrador) com thread_id.
+    # Por enquanto não repete a frase, só confirma o recebimento.
+    print(f"[agente] recebeu: {pergunta}", flush=True)
+    return "Entendi."
 
 
 def mostrar_fila():
@@ -233,14 +229,6 @@ def transcritor():
                 continue
 
             t = normalizar(texto)
-
-            # descarta o eco da própria fala da Maria
-            with lock_falado:
-                eco = ultimo_falado
-            if eco and (t == eco or (falando_tts.is_set() and t and t in eco)):
-                print(f"(eco da fala ignorado: {texto})", flush=True)
-                continue
-
             agora = time.monotonic()
             print(f"🗣️  [state {estado}] {texto}", flush=True)
 
@@ -298,8 +286,11 @@ try:
             audio, _ = stream.read(tam)
             audio = audio[:, 0]
 
-            # o microfone continua sendo lido mesmo enquanto a Maria fala;
-            # o eco é filtrado na transcrição
+            # enquanto a Maria fala, descarta o áudio para não captar o eco
+            if falando_tts.is_set():
+                blocos, falando, silencio, duracao = [], False, 0.0, 0.0
+                continue
+
             volume = np.sqrt(np.mean(audio ** 2))
 
             if volume > LIMIAR:
