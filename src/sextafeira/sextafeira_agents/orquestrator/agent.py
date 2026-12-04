@@ -29,6 +29,12 @@ def a2a(agent: Literal['worker_house', 'worker_assistant'], task: str):
     return dados
 
 
+def define_state(response: str):
+    """
+    Essa tool serve para encerrar o seu estado acordado, caso nada novo seja repetido 
+
+    """
+
 
 
 agente_orquestrador = create_agent(

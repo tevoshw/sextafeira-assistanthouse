@@ -19,6 +19,6 @@ def orquestrador(pergunta: str):
     response = response['messages'][-1].content[0]['text']
 
     return {
-        'resposta': response
+        'resposta': response,
     }
 
