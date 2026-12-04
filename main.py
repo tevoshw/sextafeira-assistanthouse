@@ -13,31 +13,22 @@ from src.sextafeira.sextafeira_agents.worker_assistant.api import router as assi
 
 import os
 import glob
-import time
-
-import os
-import glob
 import queue
 import re
 import threading
 import time
 import traceback
 import unicodedata
-import os
-import glob
-import queue
-import re
-import threading
-import time
-import traceback
-import unicodedata
+import uuid
+from collections import deque
 
-# --- DLLs do CUDA ---
+# --- DLLs do CUDA (só registra se o pacote nvidia estiver instalado) ---
 _PASTA_NVIDIA = r"C:\Users\tevos\OneDrive\Área de Trabalho\SextaFeira Pessoal\.venv\Lib\site-packages\nvidia"
-_pastas_bin = glob.glob(os.path.join(_PASTA_NVIDIA, "*", "bin"))
-for _pasta in _pastas_bin:
-    os.add_dll_directory(_pasta)
-os.environ["PATH"] = os.pathsep.join(_pastas_bin) + os.pathsep + os.environ["PATH"]
+if os.path.isdir(_PASTA_NVIDIA):
+    _pastas_bin = glob.glob(os.path.join(_PASTA_NVIDIA, "*", "bin"))
+    for _pasta in _pastas_bin:
+        os.add_dll_directory(_pasta)
+    os.environ["PATH"] = os.pathsep.join(_pastas_bin) + os.pathsep + os.environ["PATH"]
 
 import numpy as np
 import sounddevice as sd
@@ -51,8 +42,8 @@ LIMIAR = 0.01
 SILENCIO_MAX_S = 1.0
 MIN_FALA_S = 0.3
 MAX_FALA_S = 20
-TIMEOUT_ACORDADO_S = 20       # sem frases boas por esse tempo, volta a dormir
-MIN_PALAVRAS_FRASE_BOA = 2    # frase com menos palavras que isso não conta como boa
+TIMEOUT_ACORDADO_S = 20
+MIN_PALAVRAS_FRASE_BOA = 2
 
 WAKES = [
     "oi sexta feira", "oi sexta", "ola sexta feira", "ola sexta",
@@ -66,14 +57,60 @@ ACORDADO = 2
 estado = DORMINDO
 ativado_em = 0.0
 ultima_frase_boa = 0.0
+thread_id = str(uuid.uuid4())
 lock_estado = threading.Lock()
-falando_tts = threading.Event()   # enquanto a voz fala, o microfone é descartado
+falando_tts = threading.Event()   # indica que a Maria está falando
+
+# Texto que a Maria acabou de falar, para descartar o eco na transcrição
+ultimo_falado = ""
+lock_falado = threading.Lock()
 
 fila_transcricao = queue.Queue()
+fila_fala = queue.Queue()
+
+# Fila de turnos do state 2: deque com lock, para permitir imprimir sem consumir
+fila_turnos = deque()
+lock_turnos = threading.Lock()
+evento_turno = threading.Event()
+
+
+def cuda_disponivel() -> bool:
+    try:
+        import ctranslate2
+        return ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        return False
+
+
+def carregar_modelo():
+    if cuda_disponivel():
+        try:
+            m = WhisperModel("small", device="cuda", compute_type="float16")
+            _ = list(m.transcribe(np.zeros(SR, dtype=np.float32), language="pt")[0])
+            print("✅ Usando GPU (cuda).", flush=True)
+            return m
+        except Exception as e:
+            print(f"⚠️  CUDA falhou ({str(e)[:120]}). Usando CPU.", flush=True)
+    else:
+        print("ℹ️  CUDA não encontrado. Usando CPU.", flush=True)
+
+    m = WhisperModel("small", device="cpu", compute_type="int8")
+    _ = list(m.transcribe(np.zeros(SR, dtype=np.float32), language="pt")[0])
+    return m
+
+
+def normalizar(t: str) -> str:
+    t = unicodedata.normalize("NFKD", t.lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = re.sub(r"[^a-z0-9 ]", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def falar_texto(texto):
     # Motor novo a cada fala, para o SAPI não ignorar as seguintes
+    global ultimo_falado
+    with lock_falado:
+        ultimo_falado = normalizar(texto)
     falando_tts.set()
     try:
         v = pyttsx3.init()
@@ -89,31 +126,30 @@ def falar_texto(texto):
         falando_tts.clear()
 
 
-def carregar_modelo():
-    try:
-        m = WhisperModel("small", device="cuda", compute_type="float16")
-        _ = list(m.transcribe(np.zeros(SR, dtype=np.float32), language="pt")[0])
-        return m
-    except Exception as e:
-        print(f"⚠️  GPU falhou ({str(e)[:120]}). Usando CPU.", flush=True)
-        m = WhisperModel("small", device="cpu", compute_type="int8")
-        _ = list(m.transcribe(np.zeros(SR, dtype=np.float32), language="pt")[0])
-        return m
+def falador():
+    while True:
+        texto = fila_fala.get()
+        try:
+            if texto is None:
+                break
+            falar_texto(texto)
+        except Exception:
+            traceback.print_exc()
+        finally:
+            fila_fala.task_done()
 
 
 def mudar_estado(novo):
     # chamada sempre com lock_estado travado
     global estado
-    if estado != novo:
-        estado = novo
-        print(f"state {novo}", flush=True)
-
-
-def normalizar(t: str) -> str:
-    t = unicodedata.normalize("NFKD", t.lower())
-    t = "".join(c for c in t if not unicodedata.combining(c))
-    t = re.sub(r"[^a-z0-9 ]", " ", t)
-    return re.sub(r"\s+", " ", t).strip()
+    if estado == novo:
+        return
+    estado = novo
+    print(f"state {novo}", flush=True)
+    if novo == ACORDADO:
+        fila_fala.put("Oi estou acordado")
+    else:
+        fila_fala.put("Tchau voltando a dormir")
 
 
 def achar_ativacao(t: str) -> str | None:
@@ -128,8 +164,60 @@ def frase_boa(t: str) -> bool:
     return len(t.split()) >= MIN_PALAVRAS_FRASE_BOA
 
 
+def responder_turno(pergunta: str) -> str:
+    # Substitua pelo agente real. Exemplo com o orquestrador:
+    # from langchain_core.messages import HumanMessage
+    # r = agente_orquestrador.invoke(
+    #     {"messages": [HumanMessage(content=pergunta)]},
+    #     {"configurable": {"thread_id": thread_id}},
+    # )
+    # return r["messages"][-1].content
+    return f"Você disse: {pergunta}"  # teste enquanto o agente não está ligado
+
+
+def mostrar_fila():
+    # chamada com lock_turnos travado
+    itens = list(fila_turnos)
+    print(f"📋 fila de turnos ({len(itens)}): {itens}", flush=True)
+
+
+def colocar_na_fila(texto: str):
+    with lock_turnos:
+        fila_turnos.append(texto)
+        mostrar_fila()
+    evento_turno.set()
+
+
+def retirar_da_fila() -> str:
+    while True:
+        with lock_turnos:
+            if fila_turnos:
+                texto = fila_turnos.popleft()
+                mostrar_fila()
+                if not fila_turnos:
+                    evento_turno.clear()
+                return texto
+        evento_turno.wait()
+
+
+def trabalhador_turnos():
+    # um turno por vez, na ordem de chegada
+    while True:
+        texto = retirar_da_fila()
+        try:
+            fila_fala.put(responder_turno(texto))
+        except Exception:
+            traceback.print_exc()
+            fila_fala.put("Não consegui responder a isso.")
+
+
+def estado_2(texto: str):
+    # toda frase no state 2 entra na fila, em ordem
+    colocar_na_fila(texto)
+
+
 def transcritor():
-    global ativado_em, ultima_frase_boa
+    global ativado_em, ultima_frase_boa, thread_id
     while True:
         trecho = fila_transcricao.get()
         try:
@@ -145,15 +233,29 @@ def transcritor():
                 continue
 
             t = normalizar(texto)
+
+            # descarta o eco da própria fala da Maria
+            with lock_falado:
+                eco = ultimo_falado
+            if eco and (t == eco or (falando_tts.is_set() and t and t in eco)):
+                print(f"(eco da fala ignorado: {texto})", flush=True)
+                continue
+
             agora = time.monotonic()
+            print(f"🗣️  [state {estado}] {texto}", flush=True)
 
             with lock_estado:
                 if estado == DORMINDO:
-                    if achar_ativacao(t) is not None:
+                    resto = achar_ativacao(t)
+                    if resto is not None:
                         ativado_em = agora
                         ultima_frase_boa = agora
+                        thread_id = str(uuid.uuid4())
                         mudar_estado(ACORDADO)
+                        # a frase de ativação entra na fila de turnos, na ordem
+                        estado_2(resto if resto else texto)
                 else:
+                    estado_2(t)
                     if frase_boa(t):
                         ultima_frase_boa = agora
 
@@ -164,7 +266,7 @@ def transcritor():
 
 
 def vigiar_cronometro():
-    # roda a cada segundo: mostra o tempo ativo e desativa após 20 s sem frases boas
+    # a cada segundo mostra o tempo ativo; após 20 s sem frase boa, volta a dormir
     while True:
         time.sleep(1)
         with lock_estado:
@@ -176,12 +278,15 @@ def vigiar_cronometro():
                 mudar_estado(DORMINDO)
 
 
+# --- Inicialização ---
+modelo = carregar_modelo()
+
+threading.Thread(target=falador, daemon=True).start()
 threading.Thread(target=transcritor, daemon=True).start()
 threading.Thread(target=vigiar_cronometro, daemon=True).start()
+threading.Thread(target=trabalhador_turnos, daemon=True).start()
 
-modelo = carregar_modelo()
-falar_texto("modelo carregado e pronto para usar")
-
+fila_fala.put("modelo carregado e pronto para usar")
 print(f"state {estado}", flush=True)
 
 tam = int(SR * BLOCO_S)
@@ -193,11 +298,8 @@ try:
             audio, _ = stream.read(tam)
             audio = audio[:, 0]
 
-            # enquanto a voz fala, descarta o áudio para não captar a própria voz
-            if falando_tts.is_set():
-                blocos, falando, silencio, duracao = [], False, 0.0, 0.0
-                continue
-
+            # o microfone continua sendo lido mesmo enquanto a Maria fala;
+            # o eco é filtrado na transcrição
             volume = np.sqrt(np.mean(audio ** 2))
 
             if volume > LIMIAR:
@@ -217,4 +319,6 @@ try:
                     blocos, falando, silencio, duracao = [], False, 0.0, 0.0
 
 except KeyboardInterrupt:
+    print("\nEncerrando...", flush=True)
     fila_transcricao.put(None)
+    fila_fala.put(None)
