@@ -31,10 +31,9 @@ def ligar_desligar(action: str, room: str):
     }
 
 
-
 agente_orquestrador = create_agent(
     model=model_lite,
-    tools=[abrir_fechar, ligar_desligar],  
+    tools=[],  
     system_prompt=ORQUESTRADOR_SYSTEM_PROMPT,
 )
 
