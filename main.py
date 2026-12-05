@@ -3,5 +3,5 @@ from src.sextafeira.sextafeira_agents.orquestrator.api import router as orquestr
 
 
 app = FastAPI()
-app.include_router(house_router)
+app.include_router(orquestrator_router)
 
