@@ -7,39 +7,34 @@ import requests
 
 
 @tool
-def a2a(agent: Literal['worker_house', 'worker_assistant'], task: str):
-    """ 
-    Essa função permite fazer A2A (Conversar com outros agentes)
-    Existem 2 agentes disponiveis:
-        - worker_house: o agente para controlar coisas da casa, como abrir/fechar, desligar/ligar coisas
-        - worker_assistant: o agente para responder perguntas/duvidas/curiosidades e mais
-
-    Caso a query seja sobre dúvidas/ações de casa, utilize essa função. Passando o nome do agente escolhido e a task que ele deve fazer
+def abrir_fechar(action: str, room: str, object: str):
+    """Abre ou fecha um objeto de um cômodo da casa, como porta, janela ou cortina.
+    action: 'abrir' ou 'fechar'.
+    room: nome do cômodo, por exemplo 'sala' ou 'quarto'.
+    object: nome do objeto, por exemplo 'porta' ou 'janela'.
     """
+    return {
+        'action': action,
+        'room': room,
+        'object': object
+    }
 
-    print(f'Agente: {agent}')
-    print(f'Task: {task}')
-
-    r = requests.post(
-    f'http://127.0.0.1:8000/{agent}',
-    params = {'pergunta': task},
-    timeout=30)
-
-    dados = r.json()
-    return dados
-
-
-def define_state(response: str):
+@tool
+def ligar_desligar(action: str, room: str):
+    """Liga ou desliga os dispositivos de um cômodo, como luzes e tomadas.
+    action: 'ligar' ou 'desligar'.
+    room: nome do cômodo, por exemplo 'sala' ou 'quarto'.
     """
-    Essa tool serve para encerrar o seu estado acordado, caso nada novo seja repetido 
-
-    """
+    return {
+        'action': action,
+        'room': room
+    }
 
 
 
 agente_orquestrador = create_agent(
     model=model_lite,
-    tools=[a2a],  
+    tools=[abrir_fechar, ligar_desligar],  
     system_prompt=ORQUESTRADOR_SYSTEM_PROMPT,
 )
 
